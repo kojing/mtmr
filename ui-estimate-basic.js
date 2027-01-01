@@ -346,15 +346,20 @@ const weigh = v => JSON.stringify(v).replace(/[^\x00-\x7f]/g, '\\u0000').length;
  *                                   { v: 5, keys: [名前…] } 収まらないとき。行は別の Property に分ける
  *   ui-est-<キー>-<分類>-<印>-<番号>  { d: [行…] }
  * 分けた中身を先に書き、最後に見出しを差し替えるので、途中で失敗しても前の内容が残る。
+ *
+ * Content Property を書き換えるだけでは、ページは更新扱いにならない。そこで保存のあとにページの新しい版も作る。
+ * 本文が同じだと版は増えないため、HTMLマクロの中の目印のコメント（日時と変更した分類）だけを書き換える。
+ * notify が true なら、ページのウォッチャーにも通知する。
  */
-function confluenceStore(key) {
+function confluenceStore(key, notify) {
   const pageId = meta('ajs-page-id') || window.AJS?.params?.pageId;
   if (!pageId || String(pageId) === '0') return null;
-  const root = `${meta('ajs-context-path') || window.AJS?.contextPath?.() || ''}/rest/api/content/${pageId}/property`;
+  const page = `${meta('ajs-context-path') || window.AJS?.contextPath?.() || ''}/rest/api/content/${pageId}`, root = page + '/property';
   const at = {};   // 分類ごとの { ver, json, keys }
   const fail = (s, t) => Object.assign(new Error(t), { status: s });
-  const call = async (method, name, body) => {
-    const r = await fetch(name ? `${root}/${encodeURIComponent(name)}` : root, {
+  const call = (method, name, body) => send(method, name ? `${root}/${encodeURIComponent(name)}` : root, body);
+  const send = async (method, url, body) => {
+    const r = await fetch(url, {
       method, credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json', 'X-Atlassian-Token': 'no-check' }, body: body && JSON.stringify(body)
     });
@@ -395,6 +400,24 @@ function confluenceStore(key) {
       await drop(was);
     } catch (e) { await drop(keys); throw e; }
   }
+  /* ページの新しい版を作る。本文は読んだままのものを返し、目印のコメント以外は変えない */
+  async function touchPage(names, again = true) {
+    const c = await send('GET', `${page}?expand=body.storage,version`), body = c.body.storage.value;
+    const two = n => String(n).padStart(2, '0'), t = new Date(), id = encodeURIComponent(key).replace(/--+/g, '-');
+    const note = `<!-- ui-estimate[${id}] ${iso(t)} ${two(t.getHours())}:${two(t.getMinutes())}:${two(t.getSeconds())} ${names.join('、')} -->`;
+    // 目印があれば差し替え、なければこの表の div の直前に入れる
+    const at = body.indexOf(`<!-- ui-estimate[${id}] `), end = at < 0 ? -1 : body.indexOf('-->', at) + 3;
+    const div = [...body.matchAll(/<div\b[^>]*>/g)].find(m => /\bdata-ui-basic=/.test(m[0]) ? m[0].includes(`data-ui-basic="${key}"`) : key === 'main' && /\bid="ui-basic"/.test(m[0]));
+    if (at < 0 && !div) throw new Error('本文にこの表が見つかりません');
+    const value = at < 0 ? body.slice(0, div.index) + note + body.slice(div.index) : body.slice(0, at) + note + body.slice(end);
+    try {
+      await send('PUT', page, { id: String(c.id), type: c.type, title: c.title, version: { number: c.version.number + 1, minorEdit: !notify, message: `UI工数見積もり: ${names.join('、')}` }, body: { storage: { value, representation: 'storage' } } });
+    } catch (e) {
+      // 読んだあとに本文が編集された。上書きせず、新しい本文でやり直す
+      if (e.status === 409 && again) return touchPage(names, false);
+      throw e;
+    }
+  }
   const part = (d, p) => p === 'k' ? [d.k] : d[p];
   return {
     shared: true,
@@ -412,19 +435,21 @@ function confluenceStore(key) {
       PARTS.forEach((p, i) => { const v = got[i] ?? part(clone(SAMPLE), p); d[p] = p === 'k' ? v[0] : v; });
       return d;
     },
-    /* 変わった分類だけを書く。別々の分類を直した人どうしは、ぶつからない */
+    /* 変わった分類だけを書く。別々の分類を直した人どうしは、ぶつからない。ページの版を作れなかったときは false を返す */
     async save(d) {
-      const hit = [];
+      const hit = [], wrote = [];
       for (const p of PARTS) {
         const rows = part(d, p);
         if (JSON.stringify(rows) === at[p].json) continue;
         // カテゴリの人月や、移してきた基盤の項目が保存できていないのに、工程だけ新しい形にしない
         if (p === 'p' && hit.includes(PART_NAME.c)) { hit.push(PART_NAME.p); continue; }
         if (p === 'p' && at.x?.json && hit.includes(PART_NAME.b)) { hit.push(PART_NAME.p); continue; }
-        try { await writePart(p, rows); } catch (e) { if (e.status !== 409) throw e; hit.push(PART_NAME[p]); }
+        try { await writePart(p, rows); wrote.push(PART_NAME[p]); } catch (e) { if (e.status !== 409) throw e; hit.push(PART_NAME[p]); }
       }
       if (at.x?.json && at.p.form >= 5) { await drop([...at.x.keys, head('x')]); delete at.x; }
+      const listed = !wrote.length || await touchPage(wrote).then(() => true, () => false);
       if (hit.length) throw new Error(`「${hit.join('、')}」は、ほかの人が先に保存していたため保存していません。「データ」のバックアップで控えてから再読み込みしてください`);
+      return listed;
     }
   };
 }
@@ -493,7 +518,7 @@ select.go{border-left:5px solid var(--s);padding-left:8px}select.go.ta{border-le
 .all{flex-wrap:nowrap}.all button{padding:4px 10px;font-size:13px}.ct{display:block;color:var(--sub);font-size:12px;line-height:1.3}
 .hd{display:flex;flex-wrap:wrap;gap:2px 14px;align-items:baseline;padding-bottom:8px;border-bottom:2px solid var(--ink)}.hd h3{font-size:18px}.hd b{font-size:20px;color:var(--num)}.hd b small,.ro small{font-size:13px}.hd+*,.hd+.row{border-top:0}
 .row{display:grid;gap:10px;align-items:center;padding:5px 0;border-top:1px solid var(--line);min-height:48px}.nm .badge{margin-left:10px}.row .v{text-align:right;font-weight:700;color:var(--num)}.row .v small{font-weight:400;font-size:13px;color:var(--sub);margin-left:2px}
-.vw .row{grid-template-columns:minmax(0,1fr) auto 88px;gap:20px}.vw .row.tg{grid-template-columns:minmax(0,1fr) 60px auto 88px}.vw .q{color:var(--sub);font-size:13px;font-weight:400}
+.vw .row{grid-template-columns:minmax(0,1fr) auto 88px;gap:20px}.vw .row.tg{grid-template-columns:minmax(0,1fr) 60px 120px 88px}.vw .row.ir{grid-template-columns:minmax(0,1fr) 60px 56px 120px 88px}.vw .row.im{grid-template-columns:minmax(0,1fr) 56px 120px 88px}.vw .row.ib{grid-template-columns:minmax(0,1fr) 120px 88px}.vw .row .v{display:flex;justify-content:flex-end;align-items:baseline}.vw .row .v small{flex:0 0 66px;text-align:left}.vw .row .org{padding-left:3px}.pu{display:none}.vw .row.nv{grid-template-columns:minmax(0,1fr) 60px 0 88px}.vw .q{color:var(--sub);font-size:13px;text-align:right}
 .ed .rs{grid-template-columns:minmax(0,1fr) 150px 80px 116px 92px 40px}.ed .rb{grid-template-columns:minmax(0,1fr) 168px 116px 40px}.ed .rr{grid-template-columns:minmax(0,1fr) 128px 92px 116px 92px 40px}
 .ch{display:grid;grid-template-columns:minmax(0,1fr) 230px 150px 40px;gap:10px;align-items:end;padding:14px 0 12px;border-top:2px solid var(--ink)}.ch small{display:block;font-size:13px;color:var(--sub);margin-bottom:2px}.ch input[type=text]{font-weight:700;font-size:16px}.f>small{display:none}
 .th{min-height:0!important;padding:10px 0 4px!important;font-size:12px;color:var(--sub);align-items:end}.th *{color:var(--sub)!important}.th+.row{border-top:0}.card>.row:first-child{border-top:0}.th.rb>:nth-child(2),.th.rr>:nth-child(2),.th>:last-child{text-align:center}
@@ -508,7 +533,7 @@ summary{display:flex;align-items:center;min-height:44px;cursor:pointer;font-size
  .tabs{justify-content:space-between;gap:4px}.tabs button{line-height:1.3;padding:4px 2px 8px}.tabs small{display:block;margin:0;font-size:12px}
  .big{grid-template-columns:1fr 1fr;gap:16px 12px}.big>div{grid-template-rows:20px 46px auto}.big .al{grid-column:1/3;grid-template-rows:20px 70px auto}.big .al b{font-size:62px}.big b{font-size:36px}.tl u.odd{display:none}
  .ov{grid-template-columns:2.4em minmax(0,1fr) 6em 2.8em;gap:10px}.sl{gap:6px 20px}.seg{justify-content:space-between}.hd .sub:not(b *){order:3;flex-basis:100%}
- .vw .row{grid-template-columns:minmax(0,1fr) auto 80px;gap:12px}.vw .row.tg{grid-template-columns:minmax(0,1fr) 58px auto 80px;gap:10px}
+ .vw .row{grid-template-columns:minmax(0,1fr) auto 80px;gap:12px}.vw .row:is(.tg,.ir){grid-template-columns:minmax(0,1fr) 58px 62px 80px;gap:10px}.vw .row:is(.ib,.im){grid-template-columns:minmax(0,1fr) 62px 80px}.vw .row .v{display:block}.vw .row .v .pu{display:inline}.vw .row.nv{grid-template-columns:minmax(0,1fr) 58px 80px}.vw .row.nv .v{display:none}.row .org{display:block;line-height:1.2;margin:0}
  .th:not(.pr,.pn){display:none}.f>small{display:block;font-size:12px;color:var(--sub);line-height:1.5}
  .ed .rs{grid-template-columns:minmax(0,1fr) 68px 126px;gap:4px 8px;padding:12px 0}.rs select:not(.go,.rl){padding:4px 22px 4px 8px}.rs>.t{grid-column:1/3}.w .rl{width:84px}.rs>.w{grid-column:3;grid-row:1;display:flex;justify-content:space-between;align-items:center}
  .ed .rr{grid-template-columns:114px minmax(0,1fr) 84px 36px;gap:4px 8px;padding:12px 0}.rr>.t{grid-column:1/3}.rr>.rl{grid-column:3;grid-row:1}.rr>.x{grid-column:4;grid-row:1}.rr>:nth-child(4){grid-column:3/5}.rr .st button{flex-basis:32px}.rr .ig:not(.st) input{padding:6px 4px}
@@ -526,7 +551,7 @@ const f1 = n => n.toFixed(1), f2 = n => n.toFixed(2), short = (n, k = 2) => Stri
 function mount(host) {
   if (host.shadowRoot) return;
   const key = host.dataset.uiBasic || 'main';
-  const store = confluenceStore(key) || localStore(key);
+  const store = confluenceStore(key, 'notify' in host.dataset) || localStore(key);
   const root = host.attachShadow({ mode: 'open' });
   let d = clone(SAMPLE), last = JSON.stringify(d), saved = last, undo = [], busy = false;
   let tab = 'o', edit = false, out = {};   // 表示中のタブ、編集中か、計算結果を書く要素
@@ -574,7 +599,7 @@ ${edit ? `<div class="card"><h3>メンバーの人月</h3><div class="fm">${date
 
   const line = ([q, n]) => edit
       ? `<div class="row rs">${text(`s.${n}.0`, q[0], '画面名')}${cap('カテゴリ', `<select data-p="s.${n}.1" data-k="cat" aria-label="${esc(q[0])}のカテゴリ">${d.c.map(x => `<option value="${x[0]}"${x[0] === q[1] ? ' selected' : ''}>${esc(x[1] || '名前なし')}</option>`).join('')}</select>`)}${cap('画面数', unit(`s.${n}.2`, q[2], q[0] + 'の画面数', '枚'))}${cap('進捗', pick(`s.${n}.4`, q[4], q[0], STAGE))}<div class="w">${rel(`s.${n}.3`, q[3], q[0])}${kill('s', n, q[0])}</div></div>`
-      : `<div class="row tg">${name('s', [q[2] === 1 ? q[0] : `${q[0]} ×${short(q[2])}`]).replace(/<\/div>$/, flat ? `<small class="ct">${esc(d.c.find(c => c[0] === q[1])[1] || '名前なし')}</small></div>` : '</div>')}${tag(q[3])}<div class="v num"${flat ? ` data-o="s.${n}"` : ''}></div>${pick(`s.${n}.4`, q[4], q[0], STAGE)}</div>`;
+      : `<div class="row tg${flat ? '' : ' nv'}">${name('s', [q[2] === 1 ? q[0] : `${q[0]} ×${short(q[2])}`]).replace(/<\/div>$/, flat ? `<small class="ct">${esc(d.c.find(c => c[0] === q[1])[1] || '名前なし')}</small></div>` : '</div>')}${tag(q[3])}<div class="v num"${flat ? ` data-o="s.${n}"` : ''}></div>${pick(`s.${n}.4`, q[4], q[0], STAGE)}</div>`;
   const SORT = [['cat', 'カテゴリ'], ['name', '画面名'], ['pm', '人月'], ['go', '進捗']];
   /* 選んだ項目で並べる。同じ値どうしは登録順のまま */
   function sorted() {
@@ -601,7 +626,7 @@ ${edit ? `<div class="card"><h3>メンバーの人月</h3><div class="fm">${date
   const items = (c, t) => `<div class="card"><div class="hd"><h3>${t}</h3>${c === 'm' ? '' : o('x.' + c, 'span', 'sub num')}<b class="num end" data-o="t.${c}"></b></div>` + (edit && c !== 'm' ? `<div class="fm p8">${field(c === 'b' ? 'ob' : 'or', 'P80（P50の何倍）', '倍', 'pos')}</div>` : '') + heads(c === 'r' ? 'rr' : 'rb', ['項目名', ...IH[c], ...c === 'r' ? ['リリース'] : []]) + d[c].map((r, n) => edit
     ? c === 'r' ? `<div class="row rr">${text(`r.${n}.0`, r[0], '項目名')}${cap(IH.r[0], step(`r.${n}.2`, r[2], r[0] + 'の個数', ''))}${cap(IH.r[1], unit(`r.${n}.3`, r[3], r[0] + ' 1個の日数', '日'))}${cap(IH.r[2], pick(`r.${n}.4`, r[4], r[0], STEP))}${rel(`r.${n}.1`, r[1], r[0])}${kill('r', n, r[0])}</div>`
       : `<div class="row rb">${text(`${c}.${n}.0`, r[0], '項目名')}${cap(IH[c][0], step(`${c}.${n}.2`, r[2], r[0], c === 'm' ? '%' : '日'))}${cap(IH[c][1], pick(`${c}.${n}.3`, r[3], r[0], c === 'm' ? AUTO : STEP))}${kill(c, n, r[0])}</div>`
-    : `<div class="row${c === 'r' ? ' tg' : ''}">${name(c, r)}${c === 'r' ? tag(r[1]) : ''}<div class="v num">${c === 'r' ? `<span class="q">${short(r[2])}個　</span>` : c === 'm' ? `<span class="q">${short(r[2])}%　</span>` : ''}<span data-o="${c}.${n}"></span></div>${pick(`${c}.${n}.${AT[c]}`, r[AT[c]], r[0], c === 'm' ? AUTO : STEP)}</div>`).join('') +
+    : `<div class="row i${c}${c === 'r' ? ' tg' : ''}">${name(c, r)}${c === 'r' ? tag(r[1]) : ''}${c === 'b' ? '' : `<span class="q num">${short(r[2])}${c === 'r' ? '個' : '%'}</span>`}<div class="v num" data-o="${c}.${n}"></div>${pick(`${c}.${n}.${AT[c]}`, r[AT[c]], r[0], c === 'm' ? AUTO : STEP)}</div>`).join('') +
     (edit ? `<button class="add" data-a="new" data-t="${c}" style="margin-top:8px">＋ 項目</button>` : '') + '</div>';
 
   function render() {
@@ -652,7 +677,7 @@ ${edit ? `<div class="card"><h3>メンバーの人月</h3><div class="fm">${date
     const over = v => r.cap > 0 && v - r.avail >= 0.05;
     const go = r.done > 1e-9, ymd = t => `${t.getFullYear()}/${t.getMonth() + 1}/${t.getDate()}`;
     // 残りを大きく、進んだ分があれば元の値を横に小さく出す
-    const of = (a, b, u, f) => b - a > 1e-9 ? `${f(a)}<small class="sub"> / ${f(b)}${u}</small>` : `${f(b)}<small class="sub">${u}</small>`;
+    const of = (a, b, u, f) => b - a > 1e-9 ? `${f(a)}<small class="sub pu">${u}</small><small class="sub org"> / ${f(b)}${u}</small>` : `${f(b)}<small class="sub">${u}</small>`;
     // 概要
     const span = r.start && r.rate > 0 && r.rest[1] / r.rate < 600, fin = v => later(r.start, v / r.rate), begun = r.cap - r.avail > 0.05;
     // 終了日。日付が決まっていないときは、かかる月数を出す
@@ -766,7 +791,7 @@ ${edit ? `<div class="card"><h3>メンバーの人月</h3><div class="fm">${date
     async save() {
       busy = true; paint(); say('保存中…');
       const sent = JSON.stringify(d);
-      try { await store.save(JSON.parse(sent)); saved = sent; say(dirty() ? '未保存' : '保存済み'); } catch (e) { say(e.message, true); }
+      try { const listed = await store.save(JSON.parse(sent)); saved = sent; say(dirty() ? '未保存' : listed ? '保存済み' : '保存済み（ページの更新履歴には載せられませんでした）'); } catch (e) { say(e.message, true); }
       busy = false; paint();
     },
     edit() { edit = !edit; if (edit && !open.size) open.add(d.c[0][0]); render(); if (!edit && store.shared && store.stale(d) && !busy) ACT.save(); },
