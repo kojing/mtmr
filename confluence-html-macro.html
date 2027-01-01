@@ -1,0 +1,16 @@
+<!-- UI工数見積もり: このページに ui-estimate-basic.js を添付し、この内容をHTMLマクロに貼り付ける -->
+<div id="ui-basic"></div>
+<script>
+(function () {
+  var box = document.getElementById('ui-basic');
+  function meta(n) { var m = document.querySelector('meta[name="' + n + '"]'); return m ? m.content : ''; }
+  var ajs = window.AJS || {};
+  var page = meta('ajs-page-id') || (ajs.params && ajs.params.pageId);
+  var base = meta('ajs-context-path') || (ajs.contextPath ? ajs.contextPath() : '');
+  if (!page || String(page) === '0') { box.textContent = 'ページを保存すると表示されます'; return; }
+  var s = document.createElement('script');
+  s.src = base + '/download/attachments/' + page + '/ui-estimate-basic.js?t=' + Date.now();
+  s.onerror = function () { box.textContent = 'このページに ui-estimate-basic.js を添付してください'; };
+  document.body.appendChild(s);
+})();
+</script>
